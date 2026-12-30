@@ -1,0 +1,23 @@
+# Compiled binaries & build artifacts
+*.exe
+*.dll
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+build/
+
+# Runtime config & logs
+config.ini
+*.log
+cache/
+
+# IDE & OS files
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
