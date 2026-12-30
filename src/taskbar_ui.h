@@ -27,15 +27,18 @@ public:
 private:
     enum class ButtonId { None = 0, Prev = 1, PlayPause = 2, Next = 3 };
 
-    static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    static void CALLBACK WinEventProcStatic(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
-                                            LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
-    LRESULT WndProc(UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK HostWndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK BarWndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HostWndProc(UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT BarWndProc(UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool InitGraphics();
     void ReleaseGraphics();
     bool EnsureRenderTarget(int width, int height);
     void RecreateTextFormat();
+
+    bool EnsureBarWindowAttached(HWND trayHwnd);
+    void DestroyBarWindow();
 
     void CreateTrayIcon();
     void RemoveTrayIcon();
@@ -44,8 +47,7 @@ private:
 
     void OnTimerTick();
     void UpdateTaskbarGeometryAndVisibility();
-    void EnsureTopmostOverTaskbar();
-    bool IsFullscreenAppActive() const;
+    void EnsureTopOfTaskbarChildren();
     static bool IsSystemLightTaskbar();
 
     void RenderFrame();
@@ -58,10 +60,8 @@ private:
     static std::wstring FormatTimeMs(int64_t ms);
 
     HINSTANCE m_hInst = nullptr;
-    HWND m_hwnd = nullptr;
-    HWINEVENTHOOK m_fgHook = nullptr;
-    HWINEVENTHOOK m_reorderHook = nullptr;
-    HWINEVENTHOOK m_captureHook = nullptr;
+    HWND m_hostHwnd = nullptr; // Invisible top-level owner for tray icon, timers, context menu, Explorer restart recovery
+    HWND m_hwnd = nullptr;     // Native WS_CHILD | WS_EX_LAYERED window embedded directly inside Shell_TrayWnd
     UINT m_msgTaskbarCreated = 0;
     AppConfig& m_config;
     SmtcClient& m_smtc;
@@ -88,16 +88,15 @@ private:
     bool m_trayAdded = false;
     std::wstring m_lastTooltip;
 
-    // Taskbar anchoring & theme state
+    // Taskbar anchoring & theme state (m_childX / m_childY are relative to Shell_TrayWnd client origin)
     HWND m_taskbarHwnd = nullptr;
     RECT m_taskbarRect{};
-    int m_wndX = 0;
-    int m_wndY = 0;
+    int m_childX = 0;
+    int m_childY = 0;
     int m_wndW = 320;
     int m_wndH = 32;
     float m_dpiScale = 1.0f;
     bool m_isLightTaskbar = false;
-    bool m_isOverFullscreen = false;
     bool m_actuallyVisible = false;
     uint64_t m_lastGeomCheckTick = 0;
 

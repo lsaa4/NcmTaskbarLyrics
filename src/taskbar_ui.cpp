@@ -7,9 +7,8 @@
 
 namespace {
 
-TaskbarLyricsUI* g_activeUiInstance = nullptr;
-
-constexpr wchar_t kWndClassName[] = L"NcmTaskbarLyricsOverlayWnd";
+constexpr wchar_t kHostWndClass[] = L"NcmTaskbarLyricsHostWnd";
+constexpr wchar_t kBarWndClass[] = L"NcmTaskbarLyricsOverlayWnd";
 constexpr UINT kTimerRenderId = 1;
 constexpr UINT kTrayCallbackMsg = WM_APP + 101;
 
@@ -43,10 +42,6 @@ enum MenuCmd : UINT {
     CMD_WIDTH_MEDIUM = 1051,
     CMD_WIDTH_WIDE = 1052,
 
-    CMD_FS_SHOW = 1055,
-    CMD_FS_CLICKTHROUGH = 1056,
-    CMD_FS_AUTOHIDE = 1057,
-
     CMD_TOGGLE_VISIBLE = 1060,
     CMD_TOGGLE_ONLY_NCM = 1061,
     CMD_TOGGLE_HIDE_PAUSED = 1062,
@@ -73,42 +68,6 @@ bool PointInRectF(float x, float y, const D2D1_RECT_F& r) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-bool IsWindowsShellOverlayProcess(HWND hwnd) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid) return false;
-
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return false;
-
-    wchar_t path[MAX_PATH] = {};
-    DWORD sz = MAX_PATH;
-    bool isShell = false;
-    if (QueryFullProcessImageNameW(hProc, 0, path, &sz)) {
-        const wchar_t* name = wcsrchr(path, L'\\');
-        name = name ? (name + 1) : path;
-        static const wchar_t* kShellExes[] = {
-            L"explorer.exe",
-            L"ShellExperienceHost.exe",
-            L"StartMenuExperienceHost.exe",
-            L"SearchHost.exe",
-            L"SearchApp.exe",
-            L"Widgets.exe",
-            L"WidgetService.exe",
-            L"TextInputHost.exe",
-            L"ScreenClippingHost.exe"
-        };
-        for (const wchar_t* s : kShellExes) {
-            if (_wcsicmp(name, s) == 0) {
-                isShell = true;
-                break;
-            }
-        }
-    }
-    CloseHandle(hProc);
-    return isShell;
-}
-
 } // namespace
 
 TaskbarLyricsUI::TaskbarLyricsUI(HINSTANCE hInstance, AppConfig& config, SmtcClient& smtc, LyricEngine& lyrics)
@@ -123,70 +82,103 @@ bool TaskbarLyricsUI::Create() {
 
     m_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-    wc.lpfnWndProc = &TaskbarLyricsUI::WndProcStatic;
-    wc.hInstance = m_hInst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = kWndClassName;
-    RegisterClassExW(&wc);
+    WNDCLASSEXW wcHost{};
+    wcHost.cbSize = sizeof(wcHost);
+    wcHost.lpfnWndProc = &TaskbarLyricsUI::HostWndProcStatic;
+    wcHost.hInstance = m_hInst;
+    wcHost.lpszClassName = kHostWndClass;
+    RegisterClassExW(&wcHost);
 
-    DWORD exStyle = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    m_hwnd = CreateWindowExW(
-        exStyle, kWndClassName, L"网易云任务栏歌词",
-        WS_POPUP,
-        0, 0, m_wndW, m_wndH,
+    WNDCLASSEXW wcBar{};
+    wcBar.cbSize = sizeof(wcBar);
+    wcBar.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wcBar.lpfnWndProc = &TaskbarLyricsUI::BarWndProcStatic;
+    wcBar.hInstance = m_hInst;
+    wcBar.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wcBar.lpszClassName = kBarWndClass;
+    RegisterClassExW(&wcBar);
+
+    // Invisible top-level host window owns tray icon, timers, context menu, and Explorer-restart recovery
+    m_hostHwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW, kHostWndClass, L"NcmTaskbarLyricsHost",
+        WS_POPUP, 0, 0, 0, 0,
         nullptr, nullptr, m_hInst, this);
-    if (!m_hwnd) return false;
+    if (!m_hostHwnd) return false;
 
     CreateTrayIcon();
-    g_activeUiInstance = this;
-    m_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                               nullptr, &TaskbarLyricsUI::WinEventProcStatic,
-                               0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    m_reorderHook = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER,
-                                    nullptr, &TaskbarLyricsUI::WinEventProcStatic,
-                                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    m_captureHook = SetWinEventHook(EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART,
-                                    nullptr, &TaskbarLyricsUI::WinEventProcStatic,
-                                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-
     m_lastFrameTick = GetTickCount64();
     UpdateTaskbarGeometryAndVisibility();
 
-    // 30ms (~33fps) smooth low-CPU animation tick
-    SetTimer(m_hwnd, kTimerRenderId, 30, nullptr);
+    // 30ms (~33fps) smooth low-CPU animation tick owned by m_hostHwnd
+    SetTimer(m_hostHwnd, kTimerRenderId, 30, nullptr);
     return true;
 }
 
 void TaskbarLyricsUI::Destroy() {
-    if (m_fgHook) {
-        UnhookWinEvent(m_fgHook);
-        m_fgHook = nullptr;
-    }
-    if (m_reorderHook) {
-        UnhookWinEvent(m_reorderHook);
-        m_reorderHook = nullptr;
-    }
-    if (m_captureHook) {
-        UnhookWinEvent(m_captureHook);
-        m_captureHook = nullptr;
-    }
-    if (g_activeUiInstance == this) {
-        g_activeUiInstance = nullptr;
-    }
-    if (m_hwnd) {
-        KillTimer(m_hwnd, kTimerRenderId);
+    DestroyBarWindow();
+    if (m_hostHwnd) {
+        KillTimer(m_hostHwnd, kTimerRenderId);
         RemoveTrayIcon();
-        DestroyWindow(m_hwnd);
-        m_hwnd = nullptr;
+        DestroyWindow(m_hostHwnd);
+        m_hostHwnd = nullptr;
     }
     if (m_trayIcon) {
         DestroyIcon(m_trayIcon);
         m_trayIcon = nullptr;
     }
     ReleaseGraphics();
+}
+
+bool TaskbarLyricsUI::EnsureBarWindowAttached(HWND trayHwnd) {
+    if (!trayHwnd || !IsWindow(trayHwnd)) return false;
+
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        if (GetParent(m_hwnd) == trayHwnd) {
+            return true;
+        }
+        DestroyBarWindow();
+    }
+
+    // Cross-process parenting requires creating as WS_POPUP first, then SetParent -> Shell_TrayWnd + WS_CHILD.
+    // Being a native child of Shell_TrayWnd guarantees:
+    //  1. Never appears over fullscreen / borderless-fullscreen games when taskbar is covered;
+    //  2. Always stays visible ON the taskbar when pressing Win (Start Menu), clicking sidebar or notifications;
+    //  3. Zero Z-order flicker when interacting with the taskbar.
+    m_hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kBarWndClass, L"网易云任务栏歌词",
+        WS_POPUP,
+        0, 0, m_wndW, m_wndH,
+        nullptr, nullptr, m_hInst, this);
+    if (!m_hwnd) return false;
+
+    if (!SetParent(m_hwnd, trayHwnd)) {
+        DestroyBarWindow();
+        return false;
+    }
+
+    LONG_PTR style = GetWindowLongPtrW(m_hwnd, GWL_STYLE);
+    style = (style & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_CHILD | WS_CLIPSIBLINGS;
+    SetWindowLongPtrW(m_hwnd, GWL_STYLE, style);
+    SetWindowPos(m_hwnd, HWND_TOP, m_childX, m_childY, m_wndW, m_wndH,
+                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    m_actuallyVisible = false;
+    return true;
+}
+
+void TaskbarLyricsUI::DestroyBarWindow() {
+    m_actuallyVisible = false;
+    m_mouseInside = false;
+    m_trackingMouse = false;
+    m_hoverBtn = ButtonId::None;
+    m_pressedBtn = ButtonId::None;
+    if (m_hwnd) {
+        HWND h = m_hwnd;
+        m_hwnd = nullptr;
+        if (IsWindow(h)) {
+            DestroyWindow(h);
+        }
+    }
 }
 
 bool TaskbarLyricsUI::InitGraphics() {
@@ -233,7 +225,6 @@ void TaskbarLyricsUI::RecreateTextFormat() {
     if (!m_dwriteFactory) return;
 
     float fontSize = static_cast<float>(m_config.fontSizePx) * m_dpiScale;
-    // Clamp font size proportionally so it never clips inside 32px slim taskbar
     float maxSafeFont = std::max(11.0f, static_cast<float>(m_wndH) * 0.48f);
     fontSize = std::min(fontSize, maxSafeFont);
 
@@ -288,7 +279,7 @@ bool TaskbarLyricsUI::EnsureRenderTarget(int width, int height) {
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height; // top-down
+    bmi.bmiHeader.biHeight = -height;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -321,7 +312,6 @@ bool TaskbarLyricsUI::EnsureRenderTarget(int width, int height) {
 }
 
 HICON TaskbarLyricsUI::CreateAppTrayIcon() {
-    // Draw a crisp 32x32 NetEase-inspired crimson circle + clean white musical note
     constexpr int S = 32;
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -341,7 +331,6 @@ HICON TaskbarLyricsUI::CreateAppTrayIcon() {
     uint32_t* px = static_cast<uint32_t*>(bits);
     std::memset(px, 0, S * S * sizeof(uint32_t));
 
-    // Anti-aliased red circle badge
     float cx = 15.5f, cy = 15.5f, radius = 14.0f;
     for (int y = 0; y < S; ++y) {
         for (int x = 0; x < S; ++x) {
@@ -358,7 +347,6 @@ HICON TaskbarLyricsUI::CreateAppTrayIcon() {
         }
     }
 
-    // Crisp white beamed eighth note inside
     auto blendWhite = [&](int x, int y, float strength) {
         if (x < 0 || x >= S || y < 0 || y >= S) return;
         uint32_t dst = px[y * S + x];
@@ -372,17 +360,14 @@ HICON TaskbarLyricsUI::CreateAppTrayIcon() {
         px[y * S + x] = (da << 24) | (nr << 16) | (ng << 8) | nb;
     };
 
-    // Stems
     for (int y = 9; y <= 21; ++y) { blendWhite(13, y, 1.0f); blendWhite(14, y, 1.0f); }
     for (int y = 7; y <= 19; ++y) { blendWhite(21, y, 1.0f); blendWhite(22, y, 1.0f); }
-    // Top beam
     for (int x = 13; x <= 22; ++x) {
         int yTop = static_cast<int>(std::round(9.0f - (x - 13) * 0.22f));
         blendWhite(x, yTop, 1.0f);
         blendWhite(x, yTop + 1, 1.0f);
         blendWhite(x, yTop + 2, 0.85f);
     }
-    // Two note heads
     auto drawDot = [&](float hx, float hy, float hr) {
         for (int y = static_cast<int>(hy - 4); y <= static_cast<int>(hy + 4); ++y) {
             for (int x = static_cast<int>(hx - 4); x <= static_cast<int>(hx + 4); ++x) {
@@ -411,7 +396,7 @@ void TaskbarLyricsUI::CreateTrayIcon() {
     }
     ZeroMemory(&m_nid, sizeof(m_nid));
     m_nid.cbSize = sizeof(m_nid);
-    m_nid.hWnd = m_hwnd;
+    m_nid.hWnd = m_hostHwnd;
     m_nid.uID = 1;
     m_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     m_nid.uCallbackMessage = kTrayCallbackMsg;
@@ -457,128 +442,39 @@ bool TaskbarLyricsUI::IsSystemLightTaskbar() {
     return light != 0;
 }
 
-bool TaskbarLyricsUI::IsFullscreenAppActive() const {
-    // Only hide on genuine exclusive D3D fullscreen games or presentation mode.
-    // Avoid QUNS_BUSY, which Windows triggers when opening taskbar sidebars / notification flyouts.
-    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
-        if (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE) {
-            return true;
-        }
-    }
-
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == m_hwnd || fg == m_taskbarHwnd || !IsWindowVisible(fg)) return false;
-
-    // Ignore desktop, taskbar, and Windows shell flyouts / sidebars / Start / Widgets
-    wchar_t cls[96] = {};
-    GetClassNameW(fg, cls, 96);
-    static const wchar_t* kIgnoredClasses[] = {
-        L"Progman",
-        L"WorkerW",
-        L"Shell_TrayWnd",
-        L"Shell_SecondaryTrayWnd",
-        L"Windows.UI.Core.CoreWindow",
-        L"Xaml_WindowedPopupClass",
-        L"NotifyIconOverflowWindow",
-        L"TopLevelWindowForOverflowXamlIsland",
-        L"MultitaskingViewFrame",
-        L"TaskListThumbnailWnd"
-    };
-    for (const wchar_t* ic : kIgnoredClasses) {
-        if (wcscmp(cls, ic) == 0) return false;
-    }
-    if (IsWindowsShellOverlayProcess(fg)) return false;
-
-    // Tool windows / non-app overlays should never trigger fullscreen hide
-    LONG_PTR exStyle = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-    if (exStyle & WS_EX_TOOLWINDOW) return false;
-
-    RECT fgRect{};
-    if (!GetWindowRect(fg, &fgRect)) return false;
-
-    HMONITOR mon = MonitorFromWindow(m_taskbarHwnd ? m_taskbarHwnd : fg, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) return false;
-
-    return fgRect.left <= mi.rcMonitor.left &&
-           fgRect.top <= mi.rcMonitor.top &&
-           fgRect.right >= mi.rcMonitor.right &&
-           fgRect.bottom >= mi.rcMonitor.bottom;
-}
-
 void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
     m_taskbarHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
-    bool fsActive = IsFullscreenAppActive();
-    m_isOverFullscreen = fsActive;
-
-    bool allowOverFullscreen = (m_config.fullscreenBehavior != FullscreenBehavior::AutoHide);
-    bool taskbarVisible = (m_taskbarHwnd != nullptr && IsWindowVisible(m_taskbarHwnd));
-
-    if (!m_taskbarHwnd || (!taskbarVisible && !(allowOverFullscreen && fsActive))) {
-        if (m_actuallyVisible) {
-            ShowWindow(m_hwnd, SW_HIDE);
-            m_actuallyVisible = false;
-        }
+    if (!m_taskbarHwnd || !IsWindow(m_taskbarHwnd)) {
+        DestroyBarWindow();
         return;
     }
 
     RECT trayRect{};
-    if (!GetWindowRect(m_taskbarHwnd, &trayRect) || (trayRect.right - trayRect.left) <= 0 || (trayRect.bottom - trayRect.top) <= 0) {
-        if ((m_taskbarRect.right - m_taskbarRect.left) > 0 && (m_taskbarRect.bottom - m_taskbarRect.top) > 0) {
-            trayRect = m_taskbarRect;
-        } else {
-            return;
-        }
-    }
+    if (!GetWindowRect(m_taskbarHwnd, &trayRect)) return;
 
     int tbW = trayRect.right - trayRect.left;
     int tbH = trayRect.bottom - trayRect.top;
-
-    // Check if taskbar is horizontal (top/bottom) and not auto-hidden off-screen
-    HMONITOR mon = MonitorFromWindow(m_taskbarHwnd, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(mon, &mi);
-
-    bool isAutoHidden = !fsActive && ((trayRect.bottom <= mi.rcMonitor.top + 3) || (trayRect.top >= mi.rcMonitor.bottom - 3));
     bool isHorizontal = (tbW > tbH) && (tbH >= 20 && tbH <= 120);
 
-    bool hideForFullscreen = fsActive && (m_config.fullscreenBehavior == FullscreenBehavior::AutoHide);
-    bool shouldShow = m_config.visible && isHorizontal && !isAutoHidden && !hideForFullscreen;
-    if (shouldShow && m_config.autoHideWhenPaused && (!m_snap.hasSession || !m_snap.isPlaying)) {
-        shouldShow = false;
-    }
-    if (shouldShow && !m_snap.hasSession) {
-        // Hide gracefully when NetEase isn't playing anything (keeps taskbar spotless)
+    bool shouldShow = m_config.visible && isHorizontal && m_snap.hasSession;
+    if (shouldShow && m_config.autoHideWhenPaused && !m_snap.isPlaying) {
         shouldShow = false;
     }
 
     if (!shouldShow) {
-        if (m_actuallyVisible) {
+        if (m_hwnd && IsWindow(m_hwnd) && m_actuallyVisible) {
             ShowWindow(m_hwnd, SW_HIDE);
             m_actuallyVisible = false;
         }
         return;
     }
 
-    // Apply or clear hardware click-through style when overlaying a borderless fullscreen game
-    bool wantClickThrough = fsActive && (m_config.fullscreenBehavior == FullscreenBehavior::ShowClickThrough);
-    LONG_PTR curEx = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
-    bool hasClickThrough = (curEx & WS_EX_TRANSPARENT) != 0;
-    if (wantClickThrough != hasClickThrough) {
-        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, wantClickThrough ? (curEx | WS_EX_TRANSPARENT) : (curEx & ~WS_EX_TRANSPARENT));
-        if (wantClickThrough) {
-            m_mouseInside = false;
-            m_hoverBtn = ButtonId::None;
-            m_pressedBtn = ButtonId::None;
-        }
+    if (!EnsureBarWindowAttached(m_taskbarHwnd)) {
+        return;
     }
 
     // Detect theme & DPI changes
     bool light = IsSystemLightTaskbar();
-    // Query taskbar DPI via user32 GetDpiForWindow when available
     UINT dpi = 96;
     if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
         using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
@@ -610,10 +506,8 @@ void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
         }
     }
 
-    // Handle centered taskbar icons case gracefully: if icons are centered, ReBarWindow32 may cover center
     int availW = safeRight - safeLeft;
     if (availW < static_cast<int>(140 * m_dpiScale)) {
-        // Fallback: place in the left empty margin or right empty margin of taskbar
         safeLeft = trayRect.left + static_cast<int>(60 * m_dpiScale);
         availW = std::max(140, safeRight - safeLeft);
     }
@@ -621,21 +515,23 @@ void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
     int desiredW = std::min(static_cast<int>(m_config.maxWidthPx * m_dpiScale), availW);
     desiredW = std::max(desiredW, std::min(static_cast<int>(180 * m_dpiScale), availW));
 
-    int targetX = safeRight - desiredW;
+    int targetScreenX = safeRight - desiredW;
     if (m_config.align == DockAlign::Center) {
         int centerX = trayRect.left + (tbW - desiredW) / 2;
-        targetX = std::clamp(centerX, safeLeft, std::max(safeLeft, safeRight - desiredW));
+        targetScreenX = std::clamp(centerX, safeLeft, std::max(safeLeft, safeRight - desiredW));
     } else if (m_config.align == DockAlign::LeftAfterIcons) {
-        targetX = safeLeft;
+        targetScreenX = safeLeft;
     } else {
-        // RightOfCenter (Mac menu bar classic right side next to system tray)
-        targetX = std::max(safeLeft, safeRight - desiredW);
+        targetScreenX = std::max(safeLeft, safeRight - desiredW);
     }
 
-    int targetY = trayRect.top;
-    bool geomChanged = (targetX != m_wndX || targetY != m_wndY || desiredW != m_wndW || tbH != m_wndH);
-    m_wndX = targetX;
-    m_wndY = targetY;
+    // Convert to Shell_TrayWnd client coordinates
+    int childX = targetScreenX - trayRect.left;
+    int childY = 0;
+
+    bool geomChanged = (childX != m_childX || childY != m_childY || desiredW != m_wndW || tbH != m_wndH);
+    m_childX = childX;
+    m_childY = childY;
     m_wndW = desiredW;
     m_wndH = tbH;
 
@@ -644,31 +540,20 @@ void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
     }
 
     if (!m_actuallyVisible) {
-        SetWindowPos(m_hwnd, HWND_TOPMOST, m_wndX, m_wndY, m_wndW, m_wndH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(m_hwnd, HWND_TOP, m_childX, m_childY, m_wndW, m_wndH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         m_actuallyVisible = true;
     } else if (geomChanged) {
-        SetWindowPos(m_hwnd, HWND_TOPMOST, m_wndX, m_wndY, m_wndW, m_wndH, SWP_NOACTIVATE);
+        SetWindowPos(m_hwnd, HWND_TOP, m_childX, m_childY, m_wndW, m_wndH, SWP_NOACTIVATE);
     } else {
-        EnsureTopmostOverTaskbar();
+        EnsureTopOfTaskbarChildren();
     }
 }
 
-void TaskbarLyricsUI::EnsureTopmostOverTaskbar() {
-    if (!m_actuallyVisible || !m_taskbarHwnd || m_contextMenuOpen) return;
-    HWND fg = (m_config.fullscreenBehavior != FullscreenBehavior::AutoHide) ? GetForegroundWindow() : nullptr;
-    if (fg == m_hwnd) fg = nullptr;
-
-    // Walk windows above m_hwnd; if Shell_TrayWnd or a borderless fullscreen foreground window
-    // appears above us, immediately re-assert HWND_TOPMOST without stealing focus.
-    HWND walk = GetWindow(m_hwnd, GW_HWNDPREV);
-    int steps = 0;
-    while (walk && steps < 256) {
-        if (walk == m_taskbarHwnd || (fg && walk == fg)) {
-            SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            return;
-        }
-        walk = GetWindow(walk, GW_HWNDPREV);
-        ++steps;
+void TaskbarLyricsUI::EnsureTopOfTaskbarChildren() {
+    if (!m_actuallyVisible || !m_hwnd || !IsWindow(m_hwnd)) return;
+    // Stay above DesktopWindowContentBridge inside Shell_TrayWnd's child list
+    if (GetWindow(m_hwnd, GW_HWNDPREV) != nullptr) {
+        SetWindowPos(m_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -702,30 +587,33 @@ void TaskbarLyricsUI::OnTimerTick() {
     if (effectivePosMs < 0) effectivePosMs = 0;
     m_lyric = m_lyrics.QueryAt(effectivePosMs, m_snap.trackVersion);
 
-    // 4. Periodically check taskbar bounds, fullscreen state, theme
+    // 4. Periodically refresh taskbar geometry & child attachment
     if (now - m_lastGeomCheckTick >= 220) {
         m_lastGeomCheckTick = now;
         UpdateTaskbarGeometryAndVisibility();
     } else if (m_actuallyVisible) {
-        // Lightweight per-frame Z-order guard (<1us) so clicking taskbar/sidebars never flickers
-        EnsureTopmostOverTaskbar();
+        EnsureTopOfTaskbarChildren();
     }
 
-    if (!m_actuallyVisible) return;
+    if (!m_actuallyVisible || !m_hwnd || !IsWindow(m_hwnd)) return;
 
     // 5. Smooth hover fade (Mac menu bar capsule feel)
-    // Double-check cursor bounds so hover state stays responsive and never sticks
-    if (m_mouseInside && !m_contextMenuOpen) {
+    // Sync hover state directly with cursor + WindowFromPoint so cross-process WS_CHILD under
+    // Shell_TrayWnd is 100% responsive and respects occlusion (never triggers behind games/menus).
+    if (!m_contextMenuOpen) {
         POINT pt{};
-        if (GetCursorPos(&pt)) {
-            ScreenToClient(m_hwnd, &pt);
-            if (pt.y < 0 || pt.y > m_wndH ||
-                static_cast<float>(pt.x) < m_hitLeft - 6.0f ||
-                static_cast<float>(pt.x) > m_hitRight + 6.0f) {
-                m_mouseInside = false;
-                m_hoverBtn = ButtonId::None;
-                m_pressedBtn = ButtonId::None;
-            }
+        if (GetCursorPos(&pt) && WindowFromPoint(pt) == m_hwnd) {
+            POINT cli = pt;
+            ScreenToClient(m_hwnd, &cli);
+            bool inHit = (cli.y >= 0 && cli.y <= m_wndH &&
+                          static_cast<float>(cli.x) >= m_hitLeft - 4.0f &&
+                          static_cast<float>(cli.x) <= m_hitRight + 4.0f);
+            m_mouseInside = inHit;
+            m_hoverBtn = inHit ? HitTestButton(cli.x, cli.y) : ButtonId::None;
+        } else {
+            m_mouseInside = false;
+            m_hoverBtn = ButtonId::None;
+            m_pressedBtn = ButtonId::None;
         }
     }
     float targetHover = (m_mouseInside || m_contextMenuOpen) ? 1.0f : 0.0f;
@@ -777,6 +665,7 @@ std::wstring TaskbarLyricsUI::FormatTimeMs(int64_t ms) {
 }
 
 void TaskbarLyricsUI::RenderFrame() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) return;
     if (!EnsureRenderTarget(m_wndW, m_wndH) || !m_rt || !m_textFormat) return;
 
     uint64_t now = GetTickCount64();
@@ -784,7 +673,6 @@ void TaskbarLyricsUI::RenderFrame() {
     float h = static_cast<float>(m_wndH);
     float s = m_dpiScale;
 
-    // Decide what text to show according to displayMode
     std::wstring displayText;
     if (m_lyric.hasLyrics) {
         if (m_config.displayMode == LyricDisplayMode::TransPreferred && !m_lyric.transText.empty()) {
@@ -802,7 +690,6 @@ void TaskbarLyricsUI::RenderFrame() {
         displayText = m_snap.title + (m_snap.artist.empty() ? L"" : (L" - " + m_snap.artist));
     }
 
-    // Track lyric line changes for gentle fade-up transition & marquee reset
     if (displayText != m_lastDisplayedText || m_lyric.lineIndex != m_lastLyricLineIdx) {
         m_lastDisplayedText = displayText;
         m_lastLyricLineIdx = m_lyric.lineIndex;
@@ -814,7 +701,6 @@ void TaskbarLyricsUI::RenderFrame() {
     float fadeT = EaseOutCubic(lineAgeSec / 0.22f);
     float slideY = (1.0f - fadeT) * (3.5f * s);
 
-    // Measure text width using DirectWrite
     IDWriteTextLayout* layout = nullptr;
     float textWidth = 0.0f;
     if (!displayText.empty()) {
@@ -828,10 +714,6 @@ void TaskbarLyricsUI::RenderFrame() {
             }
         }
     }
-
-    // Layout horizontal bounds with silky-smooth right-anchored expansion (zero jump on hover!)
-    D2D1_RECT_F rPrev, rPlay, rNext;
-    ComputeButtonRects(w, h, rPrev, rPlay, rNext);
 
     bool showSeekToast = (now < m_seekToastUntilTick) && !m_seekToastText.empty();
     float toastW = showSeekToast ? (72.0f * s) : 0.0f;
@@ -863,7 +745,7 @@ void TaskbarLyricsUI::RenderFrame() {
         capsuleRight = std::min(w - 2.0f * s, capsuleLeft + capsuleW);
     }
 
-    // Recompute transport buttons aligned to the right inside the active capsule
+    D2D1_RECT_F rPrev, rPlay, rNext;
     {
         float btnW = std::round(24.0f * s);
         float btnH = std::min(h - 6.0f * s, std::round(22.0f * s));
@@ -883,11 +765,10 @@ void TaskbarLyricsUI::RenderFrame() {
     float textRight = capsuleRight - extraRightW;
     float textClipW = std::max(24.0f * s, textRight - textLeft);
 
-    // Smooth marquee when text is wider than clip box
     float overflow = textWidth - textClipW;
     if (overflow > 4.0f) {
         constexpr float kStartDelay = 1.0f;
-        constexpr float kScrollSpeed = 36.0f; // px/s
+        constexpr float kScrollSpeed = 36.0f;
         float scrollDur = overflow / (kScrollSpeed * s);
         float cycle = kStartDelay + scrollDur + 1.2f;
         float t = std::fmod(std::max(0.0f, lineAgeSec), cycle);
@@ -902,62 +783,47 @@ void TaskbarLyricsUI::RenderFrame() {
         m_marqueeOffset = 0.0f;
     }
 
-    // Colors adapting to Windows 11 dark/light taskbar (force high-contrast dark glass over fullscreen games)
-    bool useLight = m_isLightTaskbar && !m_isOverFullscreen;
+    bool useLight = m_isLightTaskbar;
     D2D1_COLOR_F textColor = useLight
         ? D2D1::ColorF(0.09f, 0.10f, 0.13f, (m_snap.isPlaying ? 0.92f : 0.58f) * fadeT)
-        : D2D1::ColorF(0.96f, 0.97f, 0.99f, (m_snap.isPlaying ? 0.96f : 0.62f) * fadeT);
+        : D2D1::ColorF(0.96f, 0.97f, 0.99f, (m_snap.isPlaying ? 0.95f : 0.58f) * fadeT);
     D2D1_COLOR_F shadowColor = useLight
         ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.35f * fadeT)
-        : D2D1::ColorF(0.0f, 0.0f, 0.0f, (m_isOverFullscreen ? 0.55f : 0.32f) * fadeT);
+        : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.32f * fadeT);
     D2D1_COLOR_F iconColor = useLight
         ? D2D1::ColorF(0.14f, 0.15f, 0.18f, m_snap.isPlaying ? 0.85f : 0.52f)
-        : D2D1::ColorF(0.94f, 0.95f, 0.98f, m_snap.isPlaying ? 0.90f : 0.55f);
+        : D2D1::ColorF(0.94f, 0.95f, 0.98f, m_snap.isPlaying ? 0.88f : 0.52f);
 
     m_rt->BeginDraw();
     m_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-    // 1. Subtle Mac-style frosted hover pill (or sleek translucent dark pill over borderless fullscreen games)
+    // 1. Subtle Mac-style frosted hover pill + imperceptible alpha=1/255 hit-target fill inside capsule
     {
         D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
             D2D1::RectF(capsuleLeft, 2.5f * s, capsuleRight, h - 2.5f * s),
             6.5f * s, 6.5f * s);
 
-        if (m_isOverFullscreen) {
-            float bgAlpha = 0.52f + 0.18f * ha;
-            D2D1_COLOR_F pillBg = D2D1::ColorF(0.06f, 0.07f, 0.10f, bgAlpha);
-            D2D1_COLOR_F pillBorder = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f + 0.08f * ha);
-            ID2D1SolidColorBrush* bFill = nullptr;
+        float baseHitAlpha = 0.0045f;
+        float fillAlpha = (m_hoverAlpha > 0.01f)
+            ? ((useLight ? 0.065f : 0.105f) * ha)
+            : baseHitAlpha;
+        D2D1_COLOR_F pillBg = useLight
+            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, fillAlpha)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, fillAlpha);
+
+        ID2D1SolidColorBrush* bFill = nullptr;
+        m_rt->CreateSolidColorBrush(pillBg, &bFill);
+        if (bFill) m_rt->FillRoundedRectangle(pill, bFill);
+        SafeRelease(bFill);
+
+        if (m_hoverAlpha > 0.01f) {
+            D2D1_COLOR_F pillBorder = useLight
+                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f * ha)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f * ha);
             ID2D1SolidColorBrush* bStroke = nullptr;
-            m_rt->CreateSolidColorBrush(pillBg, &bFill);
             m_rt->CreateSolidColorBrush(pillBorder, &bStroke);
-            if (bFill) m_rt->FillRoundedRectangle(pill, bFill);
             if (bStroke) m_rt->DrawRoundedRectangle(pill, bStroke, 1.0f * s);
-            SafeRelease(bFill);
             SafeRelease(bStroke);
-        } else {
-            float baseHitAlpha = 0.0045f; // ~1/255: invisible to the eye, solid for Win32 layered hit-testing
-            float fillAlpha = (m_hoverAlpha > 0.01f)
-                ? ((useLight ? 0.065f : 0.105f) * ha)
-                : baseHitAlpha;
-            D2D1_COLOR_F pillBg = useLight
-                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, fillAlpha)
-                : D2D1::ColorF(1.0f, 1.0f, 1.0f, fillAlpha);
-
-            ID2D1SolidColorBrush* bFill = nullptr;
-            m_rt->CreateSolidColorBrush(pillBg, &bFill);
-            if (bFill) m_rt->FillRoundedRectangle(pill, bFill);
-            SafeRelease(bFill);
-
-            if (m_hoverAlpha > 0.01f) {
-                D2D1_COLOR_F pillBorder = useLight
-                    ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f * ha)
-                    : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f * ha);
-                ID2D1SolidColorBrush* bStroke = nullptr;
-                m_rt->CreateSolidColorBrush(pillBorder, &bStroke);
-                if (bStroke) m_rt->DrawRoundedRectangle(pill, bStroke, 1.0f * s);
-                SafeRelease(bStroke);
-            }
         }
     }
 
@@ -969,7 +835,6 @@ void TaskbarLyricsUI::RenderFrame() {
             float ix = leftPad + 1.0f * s;
             float cy = h * 0.5f;
             if (m_snap.isPlaying) {
-                // Sleek double-stem beamed eighth note
                 float x1 = ix + 3.0f * s;
                 float x2 = ix + 9.0f * s;
                 float topY = cy - 4.8f * s;
@@ -980,7 +845,6 @@ void TaskbarLyricsUI::RenderFrame() {
                 m_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x1 - 1.3f * s, botY + 0.4f * s), 2.1f * s, 1.6f * s), bIcon);
                 m_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x2 - 1.3f * s, botY - 0.6f * s), 2.1f * s, 1.6f * s), bIcon);
             } else {
-                // Clean subtle paused glyph
                 m_rt->FillRoundedRectangle(D2D1::RoundedRect(
                     D2D1::RectF(ix + 2.0f * s, cy - 4.2f * s, ix + 4.4f * s, cy + 4.2f * s), 0.9f * s, 0.9f * s), bIcon);
                 m_rt->FillRoundedRectangle(D2D1::RoundedRect(
@@ -990,7 +854,7 @@ void TaskbarLyricsUI::RenderFrame() {
         }
     }
 
-    // 3. Lyric text with smooth clipping and edge polish
+    // 3. Lyric text with smooth clipping
     if (layout) {
         D2D1_RECT_F clipRect = D2D1::RectF(textLeft, 0.0f, textRight, h);
         m_rt->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1002,19 +866,15 @@ void TaskbarLyricsUI::RenderFrame() {
 
         float drawX = textLeft - m_marqueeOffset;
         float drawY = slideY - 0.5f * s;
-        if (bShadow) {
-            m_rt->DrawTextLayout(D2D1::Point2F(drawX, drawY + 0.9f * s), layout, bShadow);
-        }
-        if (bText) {
-            m_rt->DrawTextLayout(D2D1::Point2F(drawX, drawY), layout, bText);
-        }
+        if (bShadow) m_rt->DrawTextLayout(D2D1::Point2F(drawX, drawY + 0.9f * s), layout, bShadow);
+        if (bText) m_rt->DrawTextLayout(D2D1::Point2F(drawX, drawY), layout, bText);
 
         SafeRelease(bShadow);
         SafeRelease(bText);
         m_rt->PopAxisAlignedClip();
     }
 
-    // 4. Mini seek time toast when user scrolls mouse wheel to calibrate timeline
+    // 4. Mini seek time toast
     if (showSeekToast && m_smallFormat) {
         float toastLeft = textRight + 4.0f * s;
         D2D1_RECT_F tr = D2D1::RectF(toastLeft, 5.0f * s, toastLeft + toastW, h - 5.0f * s);
@@ -1034,9 +894,8 @@ void TaskbarLyricsUI::RenderFrame() {
         SafeRelease(bFg);
     }
 
-    // 5. Mac-style hover transport controls (Prev / Play-Pause / Next)
+    // 5. Mac-style hover transport controls
     if (m_hoverAlpha > 0.05f) {
-        float ha = EaseOutCubic(m_hoverAlpha);
         auto drawButtonBg = [&](const D2D1_RECT_F& r, ButtonId id) {
             if (m_hoverBtn != id && m_pressedBtn != id) return;
             float a = (m_pressedBtn == id) ? 0.24f : 0.15f;
@@ -1075,7 +934,6 @@ void TaskbarLyricsUI::RenderFrame() {
         m_rt->CreateSolidColorBrush(glyphCol, &bGlyph);
 
         if (bGlyph) {
-            // Prev button
             drawButtonBg(rPrev, ButtonId::Prev);
             {
                 float cx = (rPrev.left + rPrev.right) * 0.5f;
@@ -1088,7 +946,6 @@ void TaskbarLyricsUI::RenderFrame() {
                     bGlyph);
             }
 
-            // Play / Pause button
             drawButtonBg(rPlay, ButtonId::PlayPause);
             {
                 float cx = (rPlay.left + rPlay.right) * 0.5f;
@@ -1107,7 +964,6 @@ void TaskbarLyricsUI::RenderFrame() {
                 }
             }
 
-            // Next button
             drawButtonBg(rNext, ButtonId::Next);
             {
                 float cx = (rNext.left + rNext.right) * 0.5f;
@@ -1128,7 +984,6 @@ void TaskbarLyricsUI::RenderFrame() {
     SafeRelease(layout);
     if (FAILED(hrEnd)) return;
 
-    // Copy WIC PBGRA bitmap into DIB section and present via UpdateLayeredWindow
     WICRect rcLock = {0, 0, m_rtWidth, m_rtHeight};
     IWICBitmapLock* lock = nullptr;
     if (SUCCEEDED(m_wicBitmap->Lock(&rcLock, WICBitmapLockRead, &lock)) && lock) {
@@ -1144,7 +999,7 @@ void TaskbarLyricsUI::RenderFrame() {
         SafeRelease(lock);
     }
 
-    POINT ptDst = {m_wndX, m_wndY};
+    // For a WS_CHILD | WS_EX_LAYERED window, pass pptDst = nullptr so position stays locked to SetWindowPos
     SIZE szWnd = {m_wndW, m_wndH};
     POINT ptSrc = {0, 0};
     BLENDFUNCTION bf{};
@@ -1153,14 +1008,13 @@ void TaskbarLyricsUI::RenderFrame() {
     bf.SourceConstantAlpha = 255;
     bf.AlphaFormat = AC_SRC_ALPHA;
 
-    UpdateLayeredWindow(m_hwnd, nullptr, &ptDst, &szWnd, m_memDC, &ptSrc, 0, &bf, ULW_ALPHA);
+    UpdateLayeredWindow(m_hwnd, nullptr, nullptr, &szWnd, m_memDC, &ptSrc, 0, &bf, ULW_ALPHA);
 }
 
 void TaskbarLyricsUI::ShowContextMenu(POINT screenPt) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    // Header showing current track & timeline sync mode
     std::wstring header = m_snap.hasSession
         ? (L"♪ " + m_snap.title + (m_snap.artist.empty() ? L"" : (L" - " + m_snap.artist)))
         : L"♪ 网易云任务栏歌词（等待播放）";
@@ -1179,7 +1033,6 @@ void TaskbarLyricsUI::ShowContextMenu(POINT screenPt) {
     AppendMenuW(menu, MF_STRING, CMD_OPEN_NCM, L"显示 / 切换网易云窗口");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    // Sync / calibration submenu
     HMENU subSync = CreatePopupMenu();
     AppendMenuW(subSync, MF_STRING, CMD_SYNC_RESET, L"从头同步 (00:00)");
     AppendMenuW(subSync, MF_SEPARATOR, 0, nullptr);
@@ -1189,7 +1042,6 @@ void TaskbarLyricsUI::ShowContextMenu(POINT screenPt) {
     AppendMenuW(subSync, MF_STRING, CMD_OFFSET_PLUS_HALF, L"微调 +0.5 秒（Ctrl + 滚轮）");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subSync), L"歌词进度校准");
 
-    // Position submenu
     HMENU subAlign = CreatePopupMenu();
     AppendMenuW(subAlign, MF_STRING | (m_config.align == DockAlign::RightOfCenter ? MF_CHECKED : 0),
                 CMD_ALIGN_RIGHT, L"靠右贴近托盘（Mac 经典位）");
@@ -1199,7 +1051,6 @@ void TaskbarLyricsUI::ShowContextMenu(POINT screenPt) {
                 CMD_ALIGN_LEFT, L"紧跟左侧应用图标");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subAlign), L"任务栏位置");
 
-    // Display mode submenu
     HMENU subMode = CreatePopupMenu();
     AppendMenuW(subMode, MF_STRING | (m_config.displayMode == LyricDisplayMode::OriginalOnly ? MF_CHECKED : 0),
                 CMD_MODE_ORIGINAL, L"极简单行原词");
@@ -1209,29 +1060,17 @@ void TaskbarLyricsUI::ShowContextMenu(POINT screenPt) {
                 CMD_MODE_TRANS_PREF, L"优先显示中文翻译");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subMode), L"歌词语言样式");
 
-    // Font size submenu
     HMENU subFont = CreatePopupMenu();
     AppendMenuW(subFont, MF_STRING | (m_config.fontSizePx <= 12 ? MF_CHECKED : 0), CMD_FONT_SMALL, L"精致小字 (12px)");
     AppendMenuW(subFont, MF_STRING | (m_config.fontSizePx == 13 ? MF_CHECKED : 0), CMD_FONT_MEDIUM, L"标准清晰 (13px · 推荐)");
     AppendMenuW(subFont, MF_STRING | (m_config.fontSizePx >= 15 ? MF_CHECKED : 0), CMD_FONT_LARGE, L"醒目大字 (15px)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subFont), L"字体大小");
 
-    // Width submenu
     HMENU subWidth = CreatePopupMenu();
     AppendMenuW(subWidth, MF_STRING | (m_config.maxWidthPx <= 280 ? MF_CHECKED : 0), CMD_WIDTH_COMPACT, L"紧凑 (280px)");
     AppendMenuW(subWidth, MF_STRING | (m_config.maxWidthPx > 280 && m_config.maxWidthPx <= 400 ? MF_CHECKED : 0), CMD_WIDTH_MEDIUM, L"适中 (380px · 推荐)");
     AppendMenuW(subWidth, MF_STRING | (m_config.maxWidthPx > 400 ? MF_CHECKED : 0), CMD_WIDTH_WIDE, L"宽屏 (520px)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subWidth), L"歌词最大宽度");
-
-    // Fullscreen game / video behavior submenu
-    HMENU subFs = CreatePopupMenu();
-    AppendMenuW(subFs, MF_STRING | (m_config.fullscreenBehavior == FullscreenBehavior::ShowAlways ? MF_CHECKED : 0),
-                CMD_FS_SHOW, L"保持置顶显示（推荐 · 支持全屏窗口化游戏）");
-    AppendMenuW(subFs, MF_STRING | (m_config.fullscreenBehavior == FullscreenBehavior::ShowClickThrough ? MF_CHECKED : 0),
-                CMD_FS_CLICKTHROUGH, L"保持显示且鼠标穿透（游戏防误触）");
-    AppendMenuW(subFs, MF_STRING | (m_config.fullscreenBehavior == FullscreenBehavior::AutoHide ? MF_CHECKED : 0),
-                CMD_FS_AUTOHIDE, L"自动隐藏（纯无干扰模式）");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subFs), L"全屏游戏 / 视频时");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (m_config.visible ? MF_CHECKED : 0), CMD_TOGGLE_VISIBLE, L"显示任务栏歌词");
@@ -1243,10 +1082,10 @@ void TaskbarLyricsUI::ShowContextMenu(POINT screenPt) {
     AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出");
 
     m_contextMenuOpen = true;
-    SetForegroundWindow(m_hwnd);
+    SetForegroundWindow(m_hostHwnd);
     UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
         menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-        screenPt.x, screenPt.y, m_hwnd, nullptr));
+        screenPt.x, screenPt.y, m_hostHwnd, nullptr));
     m_contextMenuOpen = false;
     DestroyMenu(menu);
 
@@ -1306,10 +1145,6 @@ void TaskbarLyricsUI::HandleMenuCommand(UINT cmdId) {
         case CMD_WIDTH_MEDIUM:  m_config.maxWidthPx = 380; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
         case CMD_WIDTH_WIDE:    m_config.maxWidthPx = 520; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
 
-        case CMD_FS_SHOW:         m_config.fullscreenBehavior = FullscreenBehavior::ShowAlways; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
-        case CMD_FS_CLICKTHROUGH: m_config.fullscreenBehavior = FullscreenBehavior::ShowClickThrough; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
-        case CMD_FS_AUTOHIDE:     m_config.fullscreenBehavior = FullscreenBehavior::AutoHide; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
-
         case CMD_TOGGLE_VISIBLE:
             m_config.visible = !m_config.visible;
             UpdateTaskbarGeometryAndVisibility();
@@ -1338,23 +1173,20 @@ void TaskbarLyricsUI::HandleMenuCommand(UINT cmdId) {
     }
 }
 
-void CALLBACK TaskbarLyricsUI::WinEventProcStatic(HWINEVENTHOOK, DWORD event, HWND hwnd,
-                                                  LONG idObject, LONG, DWORD, DWORD) {
-    TaskbarLyricsUI* self = g_activeUiInstance;
-    if (!self || !self->m_actuallyVisible || self->m_contextMenuOpen) return;
-    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_CAPTURESTART) {
-        // Clicking the taskbar, sidebar, or switching into a borderless fullscreen game:
-        // immediately re-assert topmost and refresh fullscreen overlay style on next tick.
-        self->m_lastGeomCheckTick = 0;
-        self->EnsureTopmostOverTaskbar();
-    } else if (event == EVENT_OBJECT_REORDER && idObject == OBJID_WINDOW) {
-        if (hwnd == nullptr || hwnd == GetDesktopWindow() || hwnd == self->m_taskbarHwnd) {
-            self->EnsureTopmostOverTaskbar();
-        }
+LRESULT CALLBACK TaskbarLyricsUI::HostWndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    TaskbarLyricsUI* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = reinterpret_cast<TaskbarLyricsUI*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_hostHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<TaskbarLyricsUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
+    return self ? self->HostWndProc(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-LRESULT CALLBACK TaskbarLyricsUI::WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT CALLBACK TaskbarLyricsUI::BarWndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     TaskbarLyricsUI* self = nullptr;
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -1364,16 +1196,50 @@ LRESULT CALLBACK TaskbarLyricsUI::WndProcStatic(HWND hwnd, UINT msg, WPARAM wPar
     } else {
         self = reinterpret_cast<TaskbarLyricsUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
-    return self ? self->WndProc(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+    return self ? self->BarWndProc(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-LRESULT TaskbarLyricsUI::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT TaskbarLyricsUI::HostWndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
     if (m_msgTaskbarCreated != 0 && msg == m_msgTaskbarCreated) {
+        DestroyBarWindow();
         CreateTrayIcon();
         UpdateTaskbarGeometryAndVisibility();
         return 0;
     }
 
+    switch (msg) {
+        case WM_TIMER:
+            if (wParam == kTimerRenderId) {
+                OnTimerTick();
+            }
+            return 0;
+
+        case kTrayCallbackMsg:
+            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ShowContextMenu(pt);
+            } else if (lParam == WM_LBUTTONUP) {
+                m_config.visible = !m_config.visible;
+                UpdateTaskbarGeometryAndVisibility();
+            }
+            return 0;
+
+        case WM_SETTINGCHANGE:
+        case WM_DISPLAYCHANGE:
+            UpdateTaskbarGeometryAndVisibility();
+            return 0;
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+
+        default:
+            return DefWindowProcW(m_hostHwnd, msg, wParam, lParam);
+    }
+}
+
+LRESULT TaskbarLyricsUI::BarWndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_NCHITTEST: {
             POINT pt = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
@@ -1384,24 +1250,8 @@ LRESULT TaskbarLyricsUI::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             return HTCLIENT;
         }
 
-        case WM_WINDOWPOSCHANGING: {
-            auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
-            if (wp && m_actuallyVisible && !m_contextMenuOpen && !(wp->flags & SWP_HIDEWINDOW)) {
-                if (!(wp->flags & SWP_NOZORDER)) {
-                    wp->hwndInsertAfter = HWND_TOPMOST;
-                }
-            }
-            return 0;
-        }
-
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
-
-        case WM_TIMER:
-            if (wParam == kTimerRenderId) {
-                OnTimerTick();
-            }
-            return 0;
 
         case WM_MOUSEMOVE: {
             int x = static_cast<short>(LOWORD(lParam));
@@ -1484,25 +1334,10 @@ LRESULT TaskbarLyricsUI::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
-        case kTrayCallbackMsg:
-            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                ShowContextMenu(pt);
-            } else if (lParam == WM_LBUTTONUP) {
-                m_config.visible = !m_config.visible;
-                UpdateTaskbarGeometryAndVisibility();
-            }
-            return 0;
-
-        case WM_SETTINGCHANGE:
-        case WM_DISPLAYCHANGE:
-        case WM_DPICHANGED:
-            UpdateTaskbarGeometryAndVisibility();
-            return 0;
-
         case WM_DESTROY:
-            PostQuitMessage(0);
+            // Do NOT quit app when Shell_TrayWnd restarts; host window will re-attach automatically
+            m_hwnd = nullptr;
+            m_actuallyVisible = false;
             return 0;
 
         default:
