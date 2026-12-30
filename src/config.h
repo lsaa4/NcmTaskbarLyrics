@@ -19,9 +19,16 @@ enum class LyricDisplayMode : int {
     TransPreferred = 2      // 有中文翻译时优先显示翻译
 };
 
+enum class FullscreenBehavior : int {
+    ShowAlways = 0,       // 全屏窗口化时保持置顶显示（可悬停切歌）
+    ShowClickThrough = 1, // 全屏窗口化时保持显示且鼠标穿透（游戏防误触）
+    AutoHide = 2          // 全屏时自动隐藏
+};
+
 struct AppConfig {
     DockAlign align = DockAlign::RightOfCenter;
     LyricDisplayMode displayMode = LyricDisplayMode::OriginalOnly;
+    FullscreenBehavior fullscreenBehavior = FullscreenBehavior::ShowAlways;
     int fontSizePx = 13;        // 12 = 小, 13 = 标准(32px任务栏最佳), 15 = 大
     int maxWidthPx = 380;       // 280 = 紧凑, 380 = 适中, 520 = 宽屏
     bool onlyNetEase = true;    // 默认优先/仅跟随网易云音乐
@@ -56,6 +63,9 @@ struct AppConfig {
         displayMode = static_cast<LyricDisplayMode>(GetPrivateProfileIntW(L"UI", L"DisplayMode", 0, path.c_str()));
         if ((int)displayMode < 0 || (int)displayMode > 2) displayMode = LyricDisplayMode::OriginalOnly;
 
+        fullscreenBehavior = static_cast<FullscreenBehavior>(GetPrivateProfileIntW(L"UI", L"FullscreenBehavior", 0, path.c_str()));
+        if ((int)fullscreenBehavior < 0 || (int)fullscreenBehavior > 2) fullscreenBehavior = FullscreenBehavior::ShowAlways;
+
         fontSizePx = GetPrivateProfileIntW(L"UI", L"FontSizePx", 13, path.c_str());
         if (fontSizePx < 10 || fontSizePx > 22) fontSizePx = 13;
 
@@ -70,6 +80,7 @@ struct AppConfig {
         std::wstring path = GetConfigPath();
         WritePrivateProfileStringW(L"UI", L"Align", std::to_wstring((int)align).c_str(), path.c_str());
         WritePrivateProfileStringW(L"UI", L"DisplayMode", std::to_wstring((int)displayMode).c_str(), path.c_str());
+        WritePrivateProfileStringW(L"UI", L"FullscreenBehavior", std::to_wstring((int)fullscreenBehavior).c_str(), path.c_str());
         WritePrivateProfileStringW(L"UI", L"FontSizePx", std::to_wstring(fontSizePx).c_str(), path.c_str());
         WritePrivateProfileStringW(L"UI", L"MaxWidthPx", std::to_wstring(maxWidthPx).c_str(), path.c_str());
         WritePrivateProfileStringW(L"Playback", L"OnlyNetEase", onlyNetEase ? L"1" : L"0", path.c_str());

@@ -43,6 +43,10 @@ enum MenuCmd : UINT {
     CMD_WIDTH_MEDIUM = 1051,
     CMD_WIDTH_WIDE = 1052,
 
+    CMD_FS_SHOW = 1055,
+    CMD_FS_CLICKTHROUGH = 1056,
+    CMD_FS_AUTOHIDE = 1057,
+
     CMD_TOGGLE_VISIBLE = 1060,
     CMD_TOGGLE_ONLY_NCM = 1061,
     CMD_TOGGLE_HIDE_PAUSED = 1062,
@@ -506,7 +510,13 @@ bool TaskbarLyricsUI::IsFullscreenAppActive() const {
 
 void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
     m_taskbarHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (!m_taskbarHwnd || !IsWindowVisible(m_taskbarHwnd)) {
+    bool fsActive = IsFullscreenAppActive();
+    m_isOverFullscreen = fsActive;
+
+    bool allowOverFullscreen = (m_config.fullscreenBehavior != FullscreenBehavior::AutoHide);
+    bool taskbarVisible = (m_taskbarHwnd != nullptr && IsWindowVisible(m_taskbarHwnd));
+
+    if (!m_taskbarHwnd || (!taskbarVisible && !(allowOverFullscreen && fsActive))) {
         if (m_actuallyVisible) {
             ShowWindow(m_hwnd, SW_HIDE);
             m_actuallyVisible = false;
@@ -515,7 +525,13 @@ void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
     }
 
     RECT trayRect{};
-    if (!GetWindowRect(m_taskbarHwnd, &trayRect)) return;
+    if (!GetWindowRect(m_taskbarHwnd, &trayRect) || (trayRect.right - trayRect.left) <= 0 || (trayRect.bottom - trayRect.top) <= 0) {
+        if ((m_taskbarRect.right - m_taskbarRect.left) > 0 && (m_taskbarRect.bottom - m_taskbarRect.top) > 0) {
+            trayRect = m_taskbarRect;
+        } else {
+            return;
+        }
+    }
 
     int tbW = trayRect.right - trayRect.left;
     int tbH = trayRect.bottom - trayRect.top;
@@ -526,10 +542,11 @@ void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
 
-    bool isAutoHidden = (trayRect.bottom <= mi.rcMonitor.top + 3) || (trayRect.top >= mi.rcMonitor.bottom - 3);
+    bool isAutoHidden = !fsActive && ((trayRect.bottom <= mi.rcMonitor.top + 3) || (trayRect.top >= mi.rcMonitor.bottom - 3));
     bool isHorizontal = (tbW > tbH) && (tbH >= 20 && tbH <= 120);
 
-    bool shouldShow = m_config.visible && isHorizontal && !isAutoHidden && !IsFullscreenAppActive();
+    bool hideForFullscreen = fsActive && (m_config.fullscreenBehavior == FullscreenBehavior::AutoHide);
+    bool shouldShow = m_config.visible && isHorizontal && !isAutoHidden && !hideForFullscreen;
     if (shouldShow && m_config.autoHideWhenPaused && (!m_snap.hasSession || !m_snap.isPlaying)) {
         shouldShow = false;
     }
@@ -544,6 +561,19 @@ void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
             m_actuallyVisible = false;
         }
         return;
+    }
+
+    // Apply or clear hardware click-through style when overlaying a borderless fullscreen game
+    bool wantClickThrough = fsActive && (m_config.fullscreenBehavior == FullscreenBehavior::ShowClickThrough);
+    LONG_PTR curEx = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+    bool hasClickThrough = (curEx & WS_EX_TRANSPARENT) != 0;
+    if (wantClickThrough != hasClickThrough) {
+        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, wantClickThrough ? (curEx | WS_EX_TRANSPARENT) : (curEx & ~WS_EX_TRANSPARENT));
+        if (wantClickThrough) {
+            m_mouseInside = false;
+            m_hoverBtn = ButtonId::None;
+            m_pressedBtn = ButtonId::None;
+        }
     }
 
     // Detect theme & DPI changes
@@ -625,11 +655,15 @@ void TaskbarLyricsUI::UpdateTaskbarGeometryAndVisibility() {
 
 void TaskbarLyricsUI::EnsureTopmostOverTaskbar() {
     if (!m_actuallyVisible || !m_taskbarHwnd || m_contextMenuOpen) return;
-    // Walk windows above m_hwnd; if Shell_TrayWnd appears above us, lift back above taskbar
+    HWND fg = (m_config.fullscreenBehavior != FullscreenBehavior::AutoHide) ? GetForegroundWindow() : nullptr;
+    if (fg == m_hwnd) fg = nullptr;
+
+    // Walk windows above m_hwnd; if Shell_TrayWnd or a borderless fullscreen foreground window
+    // appears above us, immediately re-assert HWND_TOPMOST without stealing focus.
     HWND walk = GetWindow(m_hwnd, GW_HWNDPREV);
     int steps = 0;
     while (walk && steps < 256) {
-        if (walk == m_taskbarHwnd) {
+        if (walk == m_taskbarHwnd || (fg && walk == fg)) {
             SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             return;
         }
@@ -868,50 +902,62 @@ void TaskbarLyricsUI::RenderFrame() {
         m_marqueeOffset = 0.0f;
     }
 
-    // Colors adapting to Windows 11 dark/light taskbar
-    D2D1_COLOR_F textColor = m_isLightTaskbar
+    // Colors adapting to Windows 11 dark/light taskbar (force high-contrast dark glass over fullscreen games)
+    bool useLight = m_isLightTaskbar && !m_isOverFullscreen;
+    D2D1_COLOR_F textColor = useLight
         ? D2D1::ColorF(0.09f, 0.10f, 0.13f, (m_snap.isPlaying ? 0.92f : 0.58f) * fadeT)
-        : D2D1::ColorF(0.96f, 0.97f, 0.99f, (m_snap.isPlaying ? 0.95f : 0.58f) * fadeT);
-    D2D1_COLOR_F shadowColor = m_isLightTaskbar
+        : D2D1::ColorF(0.96f, 0.97f, 0.99f, (m_snap.isPlaying ? 0.96f : 0.62f) * fadeT);
+    D2D1_COLOR_F shadowColor = useLight
         ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.35f * fadeT)
-        : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.32f * fadeT);
-    D2D1_COLOR_F iconColor = m_isLightTaskbar
+        : D2D1::ColorF(0.0f, 0.0f, 0.0f, (m_isOverFullscreen ? 0.55f : 0.32f) * fadeT);
+    D2D1_COLOR_F iconColor = useLight
         ? D2D1::ColorF(0.14f, 0.15f, 0.18f, m_snap.isPlaying ? 0.85f : 0.52f)
-        : D2D1::ColorF(0.94f, 0.95f, 0.98f, m_snap.isPlaying ? 0.88f : 0.52f);
+        : D2D1::ColorF(0.94f, 0.95f, 0.98f, m_snap.isPlaying ? 0.90f : 0.55f);
 
     m_rt->BeginDraw();
     m_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-    // 1. Subtle Mac-style frosted hover pill
-    // Always paint an imperceptible alpha=1/255 hit-target fill inside the active capsule bounds
-    // so ULW_ALPHA layered hit-testing catches hover/wheel/clicks reliably on empty gaps between letters,
-    // while keeping pixels outside the capsule strictly alpha=0 (fully click-through).
+    // 1. Subtle Mac-style frosted hover pill (or sleek translucent dark pill over borderless fullscreen games)
     {
         D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
             D2D1::RectF(capsuleLeft, 2.5f * s, capsuleRight, h - 2.5f * s),
             6.5f * s, 6.5f * s);
 
-        float baseHitAlpha = 0.0045f; // ~1/255: invisible to the eye, solid for Win32 layered hit-testing
-        float fillAlpha = (m_hoverAlpha > 0.01f)
-            ? ((m_isLightTaskbar ? 0.065f : 0.105f) * ha)
-            : baseHitAlpha;
-        D2D1_COLOR_F pillBg = m_isLightTaskbar
-            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, fillAlpha)
-            : D2D1::ColorF(1.0f, 1.0f, 1.0f, fillAlpha);
-
-        ID2D1SolidColorBrush* bFill = nullptr;
-        m_rt->CreateSolidColorBrush(pillBg, &bFill);
-        if (bFill) m_rt->FillRoundedRectangle(pill, bFill);
-        SafeRelease(bFill);
-
-        if (m_hoverAlpha > 0.01f) {
-            D2D1_COLOR_F pillBorder = m_isLightTaskbar
-                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f * ha)
-                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f * ha);
+        if (m_isOverFullscreen) {
+            float bgAlpha = 0.52f + 0.18f * ha;
+            D2D1_COLOR_F pillBg = D2D1::ColorF(0.06f, 0.07f, 0.10f, bgAlpha);
+            D2D1_COLOR_F pillBorder = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f + 0.08f * ha);
+            ID2D1SolidColorBrush* bFill = nullptr;
             ID2D1SolidColorBrush* bStroke = nullptr;
+            m_rt->CreateSolidColorBrush(pillBg, &bFill);
             m_rt->CreateSolidColorBrush(pillBorder, &bStroke);
+            if (bFill) m_rt->FillRoundedRectangle(pill, bFill);
             if (bStroke) m_rt->DrawRoundedRectangle(pill, bStroke, 1.0f * s);
+            SafeRelease(bFill);
             SafeRelease(bStroke);
+        } else {
+            float baseHitAlpha = 0.0045f; // ~1/255: invisible to the eye, solid for Win32 layered hit-testing
+            float fillAlpha = (m_hoverAlpha > 0.01f)
+                ? ((useLight ? 0.065f : 0.105f) * ha)
+                : baseHitAlpha;
+            D2D1_COLOR_F pillBg = useLight
+                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, fillAlpha)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, fillAlpha);
+
+            ID2D1SolidColorBrush* bFill = nullptr;
+            m_rt->CreateSolidColorBrush(pillBg, &bFill);
+            if (bFill) m_rt->FillRoundedRectangle(pill, bFill);
+            SafeRelease(bFill);
+
+            if (m_hoverAlpha > 0.01f) {
+                D2D1_COLOR_F pillBorder = useLight
+                    ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f * ha)
+                    : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f * ha);
+                ID2D1SolidColorBrush* bStroke = nullptr;
+                m_rt->CreateSolidColorBrush(pillBorder, &bStroke);
+                if (bStroke) m_rt->DrawRoundedRectangle(pill, bStroke, 1.0f * s);
+                SafeRelease(bStroke);
+            }
         }
     }
 
@@ -972,10 +1018,10 @@ void TaskbarLyricsUI::RenderFrame() {
     if (showSeekToast && m_smallFormat) {
         float toastLeft = textRight + 4.0f * s;
         D2D1_RECT_F tr = D2D1::RectF(toastLeft, 5.0f * s, toastLeft + toastW, h - 5.0f * s);
-        D2D1_COLOR_F bg = m_isLightTaskbar
+        D2D1_COLOR_F bg = useLight
             ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f)
             : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f);
-        D2D1_COLOR_F fg = m_isLightTaskbar
+        D2D1_COLOR_F fg = useLight
             ? D2D1::ColorF(0.10f, 0.10f, 0.12f, 0.92f)
             : D2D1::ColorF(0.96f, 0.97f, 1.0f, 0.95f);
         ID2D1SolidColorBrush* bBg = nullptr;
@@ -994,7 +1040,7 @@ void TaskbarLyricsUI::RenderFrame() {
         auto drawButtonBg = [&](const D2D1_RECT_F& r, ButtonId id) {
             if (m_hoverBtn != id && m_pressedBtn != id) return;
             float a = (m_pressedBtn == id) ? 0.24f : 0.15f;
-            D2D1_COLOR_F c = m_isLightTaskbar
+            D2D1_COLOR_F c = useLight
                 ? D2D1::ColorF(0.0f, 0.0f, 0.0f, a * ha)
                 : D2D1::ColorF(1.0f, 1.0f, 1.0f, a * ha);
             ID2D1SolidColorBrush* b = nullptr;
@@ -1022,7 +1068,7 @@ void TaskbarLyricsUI::RenderFrame() {
             }
         };
 
-        D2D1_COLOR_F glyphCol = m_isLightTaskbar
+        D2D1_COLOR_F glyphCol = useLight
             ? D2D1::ColorF(0.10f, 0.11f, 0.14f, 0.90f * ha)
             : D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.92f * ha);
         ID2D1SolidColorBrush* bGlyph = nullptr;
@@ -1177,6 +1223,16 @@ void TaskbarLyricsUI::ShowContextMenu(POINT screenPt) {
     AppendMenuW(subWidth, MF_STRING | (m_config.maxWidthPx > 400 ? MF_CHECKED : 0), CMD_WIDTH_WIDE, L"宽屏 (520px)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subWidth), L"歌词最大宽度");
 
+    // Fullscreen game / video behavior submenu
+    HMENU subFs = CreatePopupMenu();
+    AppendMenuW(subFs, MF_STRING | (m_config.fullscreenBehavior == FullscreenBehavior::ShowAlways ? MF_CHECKED : 0),
+                CMD_FS_SHOW, L"保持置顶显示（推荐 · 支持全屏窗口化游戏）");
+    AppendMenuW(subFs, MF_STRING | (m_config.fullscreenBehavior == FullscreenBehavior::ShowClickThrough ? MF_CHECKED : 0),
+                CMD_FS_CLICKTHROUGH, L"保持显示且鼠标穿透（游戏防误触）");
+    AppendMenuW(subFs, MF_STRING | (m_config.fullscreenBehavior == FullscreenBehavior::AutoHide ? MF_CHECKED : 0),
+                CMD_FS_AUTOHIDE, L"自动隐藏（纯无干扰模式）");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subFs), L"全屏游戏 / 视频时");
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (m_config.visible ? MF_CHECKED : 0), CMD_TOGGLE_VISIBLE, L"显示任务栏歌词");
     AppendMenuW(menu, MF_STRING | (m_config.onlyNetEase ? MF_CHECKED : 0), CMD_TOGGLE_ONLY_NCM, L"仅跟随网易云音乐");
@@ -1250,6 +1306,10 @@ void TaskbarLyricsUI::HandleMenuCommand(UINT cmdId) {
         case CMD_WIDTH_MEDIUM:  m_config.maxWidthPx = 380; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
         case CMD_WIDTH_WIDE:    m_config.maxWidthPx = 520; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
 
+        case CMD_FS_SHOW:         m_config.fullscreenBehavior = FullscreenBehavior::ShowAlways; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
+        case CMD_FS_CLICKTHROUGH: m_config.fullscreenBehavior = FullscreenBehavior::ShowClickThrough; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
+        case CMD_FS_AUTOHIDE:     m_config.fullscreenBehavior = FullscreenBehavior::AutoHide; m_config.Save(); UpdateTaskbarGeometryAndVisibility(); break;
+
         case CMD_TOGGLE_VISIBLE:
             m_config.visible = !m_config.visible;
             UpdateTaskbarGeometryAndVisibility();
@@ -1283,8 +1343,9 @@ void CALLBACK TaskbarLyricsUI::WinEventProcStatic(HWINEVENTHOOK, DWORD event, HW
     TaskbarLyricsUI* self = g_activeUiInstance;
     if (!self || !self->m_actuallyVisible || self->m_contextMenuOpen) return;
     if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_CAPTURESTART) {
-        // Clicking the taskbar, Start menu, notification center or sidebar raises Shell_TrayWnd;
-        // immediately re-assert topmost over taskbar with zero visible blink.
+        // Clicking the taskbar, sidebar, or switching into a borderless fullscreen game:
+        // immediately re-assert topmost and refresh fullscreen overlay style on next tick.
+        self->m_lastGeomCheckTick = 0;
         self->EnsureTopmostOverTaskbar();
     } else if (event == EVENT_OBJECT_REORDER && idObject == OBJID_WINDOW) {
         if (hwnd == nullptr || hwnd == GetDesktopWindow() || hwnd == self->m_taskbarHwnd) {

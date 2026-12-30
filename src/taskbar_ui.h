@@ -97,6 +97,7 @@ private:
     int m_wndH = 32;
     float m_dpiScale = 1.0f;
     bool m_isLightTaskbar = false;
+    bool m_isOverFullscreen = false;
     bool m_actuallyVisible = false;
     uint64_t m_lastGeomCheckTick = 0;
 
