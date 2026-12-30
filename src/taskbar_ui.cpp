@@ -7,6 +7,8 @@
 
 namespace {
 
+TaskbarLyricsUI* g_activeUiInstance = nullptr;
+
 constexpr wchar_t kWndClassName[] = L"NcmTaskbarLyricsOverlayWnd";
 constexpr UINT kTimerRenderId = 1;
 constexpr UINT kTrayCallbackMsg = WM_APP + 101;
@@ -67,6 +69,42 @@ bool PointInRectF(float x, float y, const D2D1_RECT_F& r) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+bool IsWindowsShellOverlayProcess(HWND hwnd) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return false;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+
+    wchar_t path[MAX_PATH] = {};
+    DWORD sz = MAX_PATH;
+    bool isShell = false;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &sz)) {
+        const wchar_t* name = wcsrchr(path, L'\\');
+        name = name ? (name + 1) : path;
+        static const wchar_t* kShellExes[] = {
+            L"explorer.exe",
+            L"ShellExperienceHost.exe",
+            L"StartMenuExperienceHost.exe",
+            L"SearchHost.exe",
+            L"SearchApp.exe",
+            L"Widgets.exe",
+            L"WidgetService.exe",
+            L"TextInputHost.exe",
+            L"ScreenClippingHost.exe"
+        };
+        for (const wchar_t* s : kShellExes) {
+            if (_wcsicmp(name, s) == 0) {
+                isShell = true;
+                break;
+            }
+        }
+    }
+    CloseHandle(hProc);
+    return isShell;
+}
+
 } // namespace
 
 TaskbarLyricsUI::TaskbarLyricsUI(HINSTANCE hInstance, AppConfig& config, SmtcClient& smtc, LyricEngine& lyrics)
@@ -99,6 +137,17 @@ bool TaskbarLyricsUI::Create() {
     if (!m_hwnd) return false;
 
     CreateTrayIcon();
+    g_activeUiInstance = this;
+    m_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                               nullptr, &TaskbarLyricsUI::WinEventProcStatic,
+                               0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    m_reorderHook = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER,
+                                    nullptr, &TaskbarLyricsUI::WinEventProcStatic,
+                                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    m_captureHook = SetWinEventHook(EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART,
+                                    nullptr, &TaskbarLyricsUI::WinEventProcStatic,
+                                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
     m_lastFrameTick = GetTickCount64();
     UpdateTaskbarGeometryAndVisibility();
 
@@ -108,6 +157,21 @@ bool TaskbarLyricsUI::Create() {
 }
 
 void TaskbarLyricsUI::Destroy() {
+    if (m_fgHook) {
+        UnhookWinEvent(m_fgHook);
+        m_fgHook = nullptr;
+    }
+    if (m_reorderHook) {
+        UnhookWinEvent(m_reorderHook);
+        m_reorderHook = nullptr;
+    }
+    if (m_captureHook) {
+        UnhookWinEvent(m_captureHook);
+        m_captureHook = nullptr;
+    }
+    if (g_activeUiInstance == this) {
+        g_activeUiInstance = nullptr;
+    }
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerRenderId);
         RemoveTrayIcon();
@@ -390,22 +454,41 @@ bool TaskbarLyricsUI::IsSystemLightTaskbar() {
 }
 
 bool TaskbarLyricsUI::IsFullscreenAppActive() const {
+    // Only hide on genuine exclusive D3D fullscreen games or presentation mode.
+    // Avoid QUNS_BUSY, which Windows triggers when opening taskbar sidebars / notification flyouts.
     QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
     if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
-        if (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE) {
+        if (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE) {
             return true;
         }
     }
 
     HWND fg = GetForegroundWindow();
-    if (!fg || fg == m_hwnd || fg == m_taskbarHwnd) return false;
+    if (!fg || fg == m_hwnd || fg == m_taskbarHwnd || !IsWindowVisible(fg)) return false;
 
-    wchar_t cls[64] = {};
-    GetClassNameW(fg, cls, 64);
-    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
-        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-        return false;
+    // Ignore desktop, taskbar, and Windows shell flyouts / sidebars / Start / Widgets
+    wchar_t cls[96] = {};
+    GetClassNameW(fg, cls, 96);
+    static const wchar_t* kIgnoredClasses[] = {
+        L"Progman",
+        L"WorkerW",
+        L"Shell_TrayWnd",
+        L"Shell_SecondaryTrayWnd",
+        L"Windows.UI.Core.CoreWindow",
+        L"Xaml_WindowedPopupClass",
+        L"NotifyIconOverflowWindow",
+        L"TopLevelWindowForOverflowXamlIsland",
+        L"MultitaskingViewFrame",
+        L"TaskListThumbnailWnd"
+    };
+    for (const wchar_t* ic : kIgnoredClasses) {
+        if (wcscmp(cls, ic) == 0) return false;
     }
+    if (IsWindowsShellOverlayProcess(fg)) return false;
+
+    // Tool windows / non-app overlays should never trigger fullscreen hide
+    LONG_PTR exStyle = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TOOLWINDOW) return false;
 
     RECT fgRect{};
     if (!GetWindowRect(fg, &fgRect)) return false;
@@ -585,10 +668,13 @@ void TaskbarLyricsUI::OnTimerTick() {
     if (effectivePosMs < 0) effectivePosMs = 0;
     m_lyric = m_lyrics.QueryAt(effectivePosMs, m_snap.trackVersion);
 
-    // 4. Periodically check taskbar bounds, fullscreen state, theme, Z-order
+    // 4. Periodically check taskbar bounds, fullscreen state, theme
     if (now - m_lastGeomCheckTick >= 220) {
         m_lastGeomCheckTick = now;
         UpdateTaskbarGeometryAndVisibility();
+    } else if (m_actuallyVisible) {
+        // Lightweight per-frame Z-order guard (<1us) so clicking taskbar/sidebars never flickers
+        EnsureTopmostOverTaskbar();
     }
 
     if (!m_actuallyVisible) return;
@@ -1192,6 +1278,21 @@ void TaskbarLyricsUI::HandleMenuCommand(UINT cmdId) {
     }
 }
 
+void CALLBACK TaskbarLyricsUI::WinEventProcStatic(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                                  LONG idObject, LONG, DWORD, DWORD) {
+    TaskbarLyricsUI* self = g_activeUiInstance;
+    if (!self || !self->m_actuallyVisible || self->m_contextMenuOpen) return;
+    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_CAPTURESTART) {
+        // Clicking the taskbar, Start menu, notification center or sidebar raises Shell_TrayWnd;
+        // immediately re-assert topmost over taskbar with zero visible blink.
+        self->EnsureTopmostOverTaskbar();
+    } else if (event == EVENT_OBJECT_REORDER && idObject == OBJID_WINDOW) {
+        if (hwnd == nullptr || hwnd == GetDesktopWindow() || hwnd == self->m_taskbarHwnd) {
+            self->EnsureTopmostOverTaskbar();
+        }
+    }
+}
+
 LRESULT CALLBACK TaskbarLyricsUI::WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     TaskbarLyricsUI* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -1220,6 +1321,16 @@ LRESULT TaskbarLyricsUI::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return HTTRANSPARENT;
             }
             return HTCLIENT;
+        }
+
+        case WM_WINDOWPOSCHANGING: {
+            auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+            if (wp && m_actuallyVisible && !m_contextMenuOpen && !(wp->flags & SWP_HIDEWINDOW)) {
+                if (!(wp->flags & SWP_NOZORDER)) {
+                    wp->hwndInsertAfter = HWND_TOPMOST;
+                }
+            }
+            return 0;
         }
 
         case WM_MOUSEACTIVATE:

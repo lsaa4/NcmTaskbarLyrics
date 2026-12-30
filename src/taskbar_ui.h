@@ -28,6 +28,8 @@ private:
     enum class ButtonId { None = 0, Prev = 1, PlayPause = 2, Next = 3 };
 
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static void CALLBACK WinEventProcStatic(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+                                            LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
     LRESULT WndProc(UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool InitGraphics();
@@ -57,6 +59,9 @@ private:
 
     HINSTANCE m_hInst = nullptr;
     HWND m_hwnd = nullptr;
+    HWINEVENTHOOK m_fgHook = nullptr;
+    HWINEVENTHOOK m_reorderHook = nullptr;
+    HWINEVENTHOOK m_captureHook = nullptr;
     UINT m_msgTaskbarCreated = 0;
     AppConfig& m_config;
     SmtcClient& m_smtc;
